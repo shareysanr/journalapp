@@ -24,7 +24,13 @@ permissions:
 jobs:
   deploy:
     # Deploy after a successful image build, or when manually/config-triggered.
-    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+    # This job holds the server's SSH key, so it ignores image builds that a pull
+    # request or another repository started.
+    if: >-
+      ${{ github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      contains(fromJSON('["push", "workflow_dispatch"]'), github.event.workflow_run.event)) }}
     runs-on: ubuntu-latest
     # One deploy at a time. A push to main can start two.
     concurrency:
@@ -34,15 +40,23 @@ jobs:
     steps:
       - name: Resolve SemVer tag to pin (if any)
         id: release
+        # Passed as variables because expressions inside "run" become shell code.
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REQUESTED_TAG: ${{ github.event.inputs.backend_image_tag }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: |
           TAG=""
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.backend_image_tag }}"
-          elif [ "${{ github.event_name }}" = "workflow_run" ]; then
-            HEAD_BRANCH="${{ github.event.workflow_run.head_branch }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$REQUESTED_TAG"
+          elif [ "$EVENT_NAME" = "workflow_run" ]; then
             case "$HEAD_BRANCH" in
               v*) TAG="$HEAD_BRANCH" ;;
             esac
+          fi
+          if [ -n "$TAG" ] && ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: the version tag must look like v1.2.3"
+            exit 1
           fi
           echo "backend_image_tag=${TAG}" >> "$GITHUB_OUTPUT"
           if [ -n "$TAG" ]; then

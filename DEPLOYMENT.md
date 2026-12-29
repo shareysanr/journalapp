@@ -209,6 +209,8 @@ git tag -a v0.1.0 -m "Release v0.1.0"
 git push origin v0.1.0
 ```
 
+   The tag must look exactly like `v1.2.3`. The deploy workflow refuses anything else, such as `v1.2.3-beta`.
+
 3. GitHub Actions workflow **Build and Push Backend Docker Image** builds and pushes:
    - `${DOCKERHUB_USERNAME}/journalapp-backend:v0.1.0`
    - `${DOCKERHUB_USERNAME}/journalapp-backend:latest` (convenience only)
