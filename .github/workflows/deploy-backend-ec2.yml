@@ -108,19 +108,22 @@ jobs:
             docker compose -f docker-compose.prod.yml pull
             docker compose -f docker-compose.prod.yml run --rm --no-deps api npx prisma migrate deploy
             docker compose -f docker-compose.prod.yml up -d
+            # "up -d" does not notice changes inside alloy/config.alloy.
+            docker compose -f docker-compose.prod.yml up -d --no-deps --force-recreate alloy
             docker compose -f docker-compose.prod.yml ps
 
             test "$(docker inspect -f '{{.State.Running}}' clarity-api)" = "true"
             test "$(docker inspect -f '{{.State.Running}}' clarity-worker)" = "true"
+            test "$(docker inspect -f '{{.State.Running}}' clarity-mcp)" = "true"
             test "$(docker inspect -f '{{.State.Running}}' clarity-alloy)" = "true"
 
             for i in {1..20}; do
-              if curl -fsS http://127.0.0.1:3000/ > /dev/null; then
-                echo "Backend health check passed."
+              if curl -fsS http://127.0.0.1:3000/ > /dev/null && curl -fsS http://127.0.0.1:3001/healthz > /dev/null; then
+                echo "API and MCP health checks passed."
                 exit 0
               fi
               sleep 3
             done
 
-            echo "Backend health check failed."
+            echo "API or MCP health check failed."
             exit 1

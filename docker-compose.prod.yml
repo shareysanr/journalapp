@@ -1,12 +1,16 @@
-# Production API + worker. Neon, CloudAMQP, Cognito, and OpenAI stay external.
-# Nginx on the EC2 host should proxy to 127.0.0.1:3000.
+# Production API + worker + MCP server. Neon, CloudAMQP, Cognito, and OpenAI stay external.
+# Nginx on the EC2 host should proxy to 127.0.0.1:3000 (API) and 127.0.0.1:3001 (MCP).
 #
 # Required next to this file on the server:
 #   .env  — DATABASE_URL, Cognito, RABBITMQ_URL (CloudAMQP), FRONTEND_URL, etc.
 #   DOCKERHUB_USERNAME — Docker Hub user that GitHub Actions publishes as
 #                        ${DOCKERHUB_USERNAME}/journalapp-backend:<tag>
+#                        and ${DOCKERHUB_USERNAME}/journalapp-mcp:<tag>
 #   BACKEND_IMAGE_TAG — SemVer Docker tag to run in production (e.g. v0.1.0)
 #                       Production must NOT rely on the mutable "latest" tag.
+#   .env.mcp — MCP server settings, including its private signing key. Keep it separate
+#              from .env, which the API and worker load. Without this file, every
+#              Compose command here fails.
 #   alloy/config.alloy — Grafana Alloy log-shipping config
 #   GRAFANA_CLOUD_LOGS_URL, GRAFANA_CLOUD_LOGS_USERNAME, GRAFANA_CLOUD_LOGS_TOKEN
 
@@ -21,6 +25,9 @@ services:
       PORT: "3000"
     ports:
       - "127.0.0.1:3000:3000"
+    networks:
+      - default
+      - mcp
     command: ["node", "dist/server.js"]
 
   worker:
@@ -31,6 +38,35 @@ services:
     environment:
       NODE_ENV: production
     command: ["node", "dist/workers/weeklyReportWorker.js"]
+
+  # Lets Claude read a signed-in user's journal entries. See mcp-server/README.md.
+  mcp:
+    image: ${DOCKERHUB_USERNAME}/journalapp-mcp:${BACKEND_IMAGE_TAG}
+    container_name: clarity-mcp
+    restart: unless-stopped
+    init: true
+    mem_limit: 128m
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # Its own network: it can reach the API, but not the other containers.
+    networks:
+      - mcp
+    env_file: .env.mcp
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "3001"
+      CLARITY_API_URL: http://api:3000
+    ports:
+      - "127.0.0.1:3001:3001"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/healthz').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
 
   alloy:
     image: grafana/alloy:v1.10.2
@@ -54,6 +90,9 @@ services:
     depends_on:
       - api
       - worker
+
+networks:
+  mcp:
 
 volumes:
   alloy-data:

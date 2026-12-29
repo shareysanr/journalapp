@@ -1,4 +1,4 @@
-// Grafana Alloy — ship Docker logs from clarity-api and clarity-worker to Grafana Cloud Logs (Loki).
+// Grafana Alloy — ship Docker logs from clarity-api, clarity-worker and clarity-mcp to Grafana Cloud Logs (Loki).
 // Credentials come from environment variables. Do not put secrets in this file.
 
 logging {
@@ -11,7 +11,7 @@ discovery.docker "clarity" {
 
   filter {
     name   = "name"
-    values = ["clarity-api", "clarity-worker"]
+    values = ["clarity-api", "clarity-worker", "clarity-mcp"]
   }
 }
 

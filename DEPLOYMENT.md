@@ -2,11 +2,12 @@
 
 This document describes the deployment and operational workflow for the Clarity backend.
 
-The production backend runs on an AWS EC2 instance using Docker Compose. The application consists of three containers:
+The production backend runs on an AWS EC2 instance using Docker Compose. The application consists of four containers:
 
 - **API container (`clarity-api`)** – Runs the Express backend (`node dist/server.js`)
 - **Worker container (`clarity-worker`)** – Processes RabbitMQ jobs (`node dist/workers/weeklyReportWorker.js`)
-- **Alloy container (`clarity-alloy`)** – Ships API and worker stdout/stderr logs to Grafana Cloud Logs
+- **MCP container (`clarity-mcp`)** – Lets Claude read a signed-in user's journal entries (see **MCP Server**)
+- **Alloy container (`clarity-alloy`)** – Ships API, worker and MCP stdout/stderr logs to Grafana Cloud Logs
 
 The backend uses the following external services:
 
@@ -18,7 +19,7 @@ The backend uses the following external services:
 - **Cloudflare** – DNS and HTTPS (see **HTTPS between Cloudflare and EC2**)
 - **Grafana Cloud Logs** – Centralized logs collected by Grafana Alloy
 
-Nginx runs directly on the EC2 host. It accepts HTTPS from Cloudflare and reverse proxies requests to the API container on `127.0.0.1:3000`.
+Nginx runs directly on the EC2 host. It accepts HTTPS from Cloudflare and reverse proxies requests to the API container on `127.0.0.1:3000` and the MCP container on `127.0.0.1:3001`.
 
 ---
 
@@ -45,6 +46,7 @@ GitHub Actions: Deploy Backend to EC2
      │  docker compose pull → prisma migrate deploy → up -d
      ▼
 clarity-api / clarity-worker run journalapp-backend:v0.1.0
+clarity-mcp runs journalapp-mcp:v0.1.0
 ```
 
 ---
@@ -98,6 +100,7 @@ Before deploying the application, ensure the following are available:
 - GitHub repository
 - Docker image published by GitHub Actions
 - Production `.env` file
+- Production `.env.mcp` file (see **MCP Server**)
 - `docker-compose.prod.yml`
 - Nginx configured to proxy requests to `127.0.0.1:3000`
 - Grafana Cloud stack (Logs / Loki)
@@ -164,7 +167,7 @@ The following steps assume that the production AWS infrastructure has already be
 
 - `docker-compose.prod.yml`
 - `alloy/config.alloy` (keep the `alloy/` directory next to the Compose file)
-- production `.env`
+- production `.env` and `.env.mcp`
 
 3. Authenticate with Docker Hub if the repository is private.
 
@@ -214,13 +217,17 @@ git push origin v0.1.0
 3. GitHub Actions workflow **Build and Push Backend Docker Image** builds and pushes:
    - `${DOCKERHUB_USERNAME}/journalapp-backend:v0.1.0`
    - `${DOCKERHUB_USERNAME}/journalapp-backend:latest` (convenience only)
+   - `${DOCKERHUB_USERNAME}/journalapp-mcp` with the same two tags
 4. Workflow **Deploy Backend to EC2** runs after that build succeeds and:
    - syncs `/opt/clarity` with `origin/main` (`git fetch` / `checkout` / `reset --hard`)
    - writes `BACKEND_IMAGE_TAG=v0.1.0` into `/opt/clarity/.env`
    - runs `docker compose -f docker-compose.prod.yml pull`
    - runs `docker compose -f docker-compose.prod.yml run --rm --no-deps api npx prisma migrate deploy`
    - runs `docker compose -f docker-compose.prod.yml up -d`
-   - verifies `clarity-api`, `clarity-worker`, `clarity-alloy`, and `http://127.0.0.1:3000/`
+   - recreates `clarity-alloy`, so that it loads changes to `alloy/config.alloy`
+   - verifies all four containers, `http://127.0.0.1:3000/` and `http://127.0.0.1:3001/healthz`
+
+Deploys run one at a time. Let one finish before starting another: GitHub keeps only the newest waiting deploy, so a waiting release could be dropped.
 
 You can also deploy a specific tag manually from GitHub Actions → **Deploy Backend to EC2** → **Run workflow** and set `backend_image_tag` (for example `v0.1.0`).
 
@@ -404,7 +411,7 @@ Follow this order, because each step depends on the one before it:
 
 # Grafana Cloud Logs
 
-Grafana Alloy reads stdout/stderr from `clarity-api` and `clarity-worker` and forwards them to Grafana Cloud Logs (Loki). Application code is unchanged.
+Grafana Alloy reads stdout/stderr from `clarity-api`, `clarity-worker` and `clarity-mcp` and forwards them to Grafana Cloud Logs (Loki). Application code is unchanged.
 
 ## Credentials to create
 
@@ -463,21 +470,59 @@ You should see Pino JSON lines from the API and worker. If nothing appears, chec
 
 ---
 
+# MCP Server
+
+`https://mcp.shareysanr.xyz/mcp` lets a Clarity user connect Claude and read their own journal entries. `mcp-server/README.md` explains the code and how users connect.
+
+A request goes Claude → Cloudflare → Nginx → `clarity-mcp` → `clarity-api`. The MCP server checks the user's Cognito token, then signs a 60-second token that lets it read that user's entries from the API. It has no database access. Its container has a read-only file system, no Linux capabilities and a 128 MB memory limit, and it shares a network only with the API.
+
+## Settings
+
+Both files are in `/opt/clarity` on the server and are never committed. **Without `.env.mcp`, every Compose command fails, including API deploys.**
+
+| File | MCP settings | Loaded by |
+|---|---|---|
+| `.env.mcp` (mode 600) | `MCP_TOKEN_PRIVATE_KEY` (secret), `MCP_PUBLIC_URL`, `COGNITO_USER_POOL_ID`, `COGNITO_DOMAIN`, `COGNITO_MCP_CLIENT_ID` | `clarity-mcp` only |
+| `.env` | `MCP_TOKEN_PUBLIC_KEY` | API and worker |
+
+Never put the private key in `.env`, because the API and worker load that file.
+
+To replace the keys, create a new pair, update both files and run `docker compose -f docker-compose.prod.yml up -d`. Claude's requests fail for a few seconds while the containers restart, and users stay signed in.
+
+## Cognito resources
+
+Added to the production user pool with the AWS CLI. **Terraform does not manage them.**
+
+| Resource | Value |
+|---|---|
+| Resource server | `https://mcp.shareysanr.xyz/mcp`, with the scope `entries.read`. It must match `MCP_PUBLIC_URL` exactly |
+| App client | `clarity-mcp`, public, ID `65esa1n6qbo5plkvuoblrh9oen` (not secret) |
+
+`aws cognito-idp update-user-pool-client` resets every setting that is left out, so pass all of them when changing the client.
+
+## Take the connector offline
+
+Delete the `mcp` DNS record in Cloudflare. The web app is not affected.
+
+---
+
 # Rollback
 
 If a deployment introduces an issue, roll back to a previous SemVer image.
 
+**Do not go below `v0.5.0`**, the first version with an MCP image. To go back further, first revert the change that added `mcp` to `docker-compose.prod.yml`.
+
 Option A — GitHub Actions (preferred):
 
 1. Actions → **Deploy Backend to EC2** → **Run workflow**
-2. Set `backend_image_tag` to a previous tag (for example `v0.1.0`)
+2. Set `backend_image_tag` to a previous tag (for example `v0.5.0`)
 3. Run the workflow
 
 Option B — on the server:
 
 ```bash
 cd /opt/clarity
-# edit .env: BACKEND_IMAGE_TAG=v0.1.0
+# edit .env: BACKEND_IMAGE_TAG=v0.5.0
 docker compose -f docker-compose.prod.yml pull
 docker compose -f docker-compose.prod.yml up -d
 ```
@@ -500,6 +545,8 @@ docker compose -f docker-compose.prod.yml down
 | Backend unavailable | Verify the API and worker containers are running using `docker compose ps`. |
 | `curl` to `127.0.0.1:3000` fails | Ensure the API container is running and listening on port `3000`. |
 | Public website unavailable | Verify Nginx is proxying requests to `127.0.0.1:3000` and that Cloudflare DNS is configured correctly. |
+| Claude cannot connect or sign in | Check `docker compose -f docker-compose.prod.yml logs mcp`. If requests never arrive, look for blocked requests in Cloudflare under **Security**. |
+| Claude signs in, but reading entries fails | The key pair may not match. Look for `mcp_auth_failed` in the API logs. |
 | Cloudflare error 521 or 522 | Cloudflare cannot reach the server. Check that Nginx is running and listening on 443, and that the security group has all of Cloudflare's ranges. |
 | Cloudflare error 525 | The TLS handshake failed. Run `sudo nginx -t`, and check the certificate and key paths. |
 | Cloudflare error 526 | Cloudflare rejected the certificate. Check that it has not expired or been revoked, and that it covers the hostname. |
