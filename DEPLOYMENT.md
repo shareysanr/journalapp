@@ -15,10 +15,10 @@ The backend uses the following external services:
 - **AWS Cognito** – Authentication
 - **OpenAI** – Weekly report generation
 - **Netlify** – Frontend hosting
-- **Cloudflare** – DNS and HTTPS
+- **Cloudflare** – DNS and HTTPS (see **HTTPS between Cloudflare and EC2**)
 - **Grafana Cloud Logs** – Centralized logs collected by Grafana Alloy
 
-Nginx runs directly on the EC2 host and reverse proxies requests to the API container on `127.0.0.1:3000`.
+Nginx runs directly on the EC2 host. It accepts HTTPS from Cloudflare and reverse proxies requests to the API container on `127.0.0.1:3000`.
 
 ---
 
@@ -343,6 +343,63 @@ Verify:
 
 ---
 
+# HTTPS between Cloudflare and EC2
+
+Visitors connect to Cloudflare over HTTPS, and Cloudflare connects to Nginx over HTTPS on port 443 and checks its certificate. Set up on 2026-12-28 for two hostnames: `api.shareysanr.xyz` and `mcp.shareysanr.xyz`.
+
+`shareysanr.xyz` itself is a different website on Cloudflare Pages. Limit every Cloudflare change to the two hostnames above. Do not use domain-wide settings such as "Always Use HTTPS".
+
+| Where | What |
+|---|---|
+| Nginx site | `/etc/nginx/sites-available/clarity` (ports 80 and 443) |
+| Certificate | `/etc/ssl/certs/clarity-origin.pem`, a Cloudflare Origin CA certificate for both hostnames |
+| Private key | `/etc/ssl/private/clarity-origin.key`, mode 600. Never copy it off the server |
+| Cloudflare Configuration Rule | `Clarity origin TLS`: SSL set to Strict |
+| Cloudflare Redirect Rule | `Clarity HTTP to HTTPS`: 308, which keeps the request's method and body |
+| EC2 security group | Port 443 open to Cloudflare's IPv4 ranges only |
+
+Only Cloudflare trusts this certificate. A browser that connects straight to the server would show a warning.
+
+The domain-wide SSL mode does not affect these hostnames while `Clarity origin TLS` is on. It was Flexible in Automatic mode, and Cloudflare may raise it from 2027-01-19.
+
+## Certificate renewal
+
+**The certificate expires on 2041-12-24, and Cloudflare sends no reminder.** To replace it:
+
+1. On the server, create a signing request from the existing key:
+
+   ```bash
+   sudo openssl req -new -key /etc/ssl/private/clarity-origin.key -out /tmp/clarity-origin.csr \
+     -subj "/CN=api.shareysanr.xyz" \
+     -addext "subjectAltName=DNS:api.shareysanr.xyz,DNS:mcp.shareysanr.xyz"
+   ```
+
+2. In Cloudflare, open **SSL/TLS → Origin Server → Create Certificate → Use my private key and CSR**, and list only the two hostnames.
+3. Back up the old certificate, save the new one in its place, then run `sudo nginx -t && sudo systemctl reload nginx`.
+4. Check the API, then revoke the old certificate in Cloudflare.
+
+## Cloudflare's address ranges
+
+Cloudflare rarely changes its ranges, but a new range that the security group lacks causes timeouts (error 522) for some requests. This lists the differences, and prints nothing when they match:
+
+```bash
+diff <(curl -fsS https://www.cloudflare.com/ips-v4 | sort) \
+  <(aws ec2 describe-security-groups --region us-east-2 --group-ids <security group ID> \
+    --query 'SecurityGroups[0].IpPermissions[?FromPort==`443`].IpRanges[].CidrIp' --output text | tr '\t' '\n' | sort)
+```
+
+## Undo
+
+Follow this order, because each step depends on the one before it:
+
+1. Check that port 80 is open in the security group. Cloudflare needs it once step 2 is done.
+2. Turn off `Clarity origin TLS`. Cloudflare then uses the domain-wide mode. This works only if that mode is still Flexible, and it sends passwords and tokens unencrypted between Cloudflare and EC2, so use it only briefly.
+3. Only if Nginx itself is the problem, restore `/root/clarity.nginx.before-https` to the site file, run `sudo nginx -t`, and reload.
+
+`Clarity HTTP to HTTPS` is independent and can be turned off at any time.
+
+---
+
 # Grafana Cloud Logs
 
 Grafana Alloy reads stdout/stderr from `clarity-api` and `clarity-worker` and forwards them to Grafana Cloud Logs (Loki). Application code is unchanged.
@@ -441,6 +498,9 @@ docker compose -f docker-compose.prod.yml down
 | Backend unavailable | Verify the API and worker containers are running using `docker compose ps`. |
 | `curl` to `127.0.0.1:3000` fails | Ensure the API container is running and listening on port `3000`. |
 | Public website unavailable | Verify Nginx is proxying requests to `127.0.0.1:3000` and that Cloudflare DNS is configured correctly. |
+| Cloudflare error 521 or 522 | Cloudflare cannot reach the server. Check that Nginx is running and listening on 443, and that the security group has all of Cloudflare's ranges. |
+| Cloudflare error 525 | The TLS handshake failed. Run `sudo nginx -t`, and check the certificate and key paths. |
+| Cloudflare error 526 | Cloudflare rejected the certificate. Check that it has not expired or been revoked, and that it covers the hostname. |
 | CORS errors | Verify `FRONTEND_URL` matches the deployed Netlify frontend URL. |
 | Authentication failures | Verify the Cognito User Pool, App Client, and backend Cognito environment variables. |
 | Weekly reports are not generated | Verify the worker container is running and connected to CloudAMQP, then inspect the worker logs. |
