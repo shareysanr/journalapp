@@ -26,6 +26,10 @@ jobs:
     # Deploy after a successful image build, or when manually/config-triggered.
     if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
+    # One deploy at a time. A push to main can start two.
+    concurrency:
+      group: deploy-ec2
+      cancel-in-progress: false
 
     steps:
       - name: Resolve SemVer tag to pin (if any)
@@ -75,6 +79,9 @@ jobs:
               fi
               echo "Pinned BACKEND_IMAGE_TAG=${BACKEND_IMAGE_TAG} in /opt/clarity/.env"
             fi
+            # Compose prefers shell variables to .env. Without a new tag this one is
+            # empty, which would hide the pinned version.
+            unset BACKEND_IMAGE_TAG
 
             if ! grep -qE '^BACKEND_IMAGE_TAG=v[0-9]' .env; then
               echo "ERROR: BACKEND_IMAGE_TAG must be set to a SemVer tag (e.g. v0.1.0) in /opt/clarity/.env"
