@@ -3,6 +3,8 @@ import * as z from "zod/v4";
 import type { SignServiceToken } from "../serviceToken.js";
 
 const TIMEOUT_MS = 10_000;
+// A year of long entries is under 1 MB. The limit protects the server's memory.
+export const MAX_RESPONSE_BYTES = 2_000_000;
 
 // Same fields as the Entry type in backend/src/routes/entries.routes.ts.
 const entrySchema = z.object({
@@ -22,6 +24,34 @@ const entrySchema = z.object({
 });
 
 const responseSchema = z.object({ data: z.object({ entries: z.array(entrySchema) }) });
+
+export class TooMuchDataError extends Error {
+  constructor() {
+    super("Clarity API response is too large");
+  }
+}
+
+// Stops reading at the limit. It never returns part of a response.
+async function readBody(response: Response): Promise<string> {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of response.body ?? []) {
+    size += chunk.length;
+    if (size > MAX_RESPONSE_BYTES) {
+      throw new TooMuchDataError();
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined; // The original error can quote journal text.
+  }
+}
 
 export type JournalEntry = z.infer<typeof entrySchema>;
 
@@ -47,7 +77,7 @@ export function createGetEntries(apiUrl: URL, signToken: SignServiceToken): GetE
       throw new Error(`Clarity API responded with status ${response.status}`);
     }
 
-    const parsed = responseSchema.safeParse(await response.json());
+    const parsed = responseSchema.safeParse(parseJson(await readBody(response)));
     if (!parsed.success) {
       // Zod's own message is not used, so that journal text cannot reach the logs.
       throw new Error("Clarity API returned an unexpected response");

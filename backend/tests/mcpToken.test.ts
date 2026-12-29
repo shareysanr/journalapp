@@ -12,6 +12,10 @@ describe("createMcpTokenVerifier", () => {
     expect(verify(signTestMcpToken(privateKey))).toBe("user-a");
   });
 
+  it("allows a small clock difference", () => {
+    expect(verify(signTestMcpToken(privateKey, { iat: now + 10, exp: now + 70 }))).toBe("user-a");
+  });
+
   it("rejects a token signed with another key", () => {
     expect(() => verify(signTestMcpToken(createTestKeyPair().privateKey))).toThrow();
   });
@@ -38,6 +42,8 @@ describe("createMcpTokenVerifier", () => {
     ["without expiry", { exp: undefined }],
     ["without issue time", { iat: undefined }],
     ["long-lived", { exp: now + 3600 }],
+    ["dated in the future", { iat: now + 3600, exp: now + 3660 }],
+    ["that expires before it was issued", { iat: now + 25, exp: now + 20 }],
     ["for another audience", { aud: "other-api" }],
     ["from another issuer", { iss: "https://example.com" }],
     ["with another scope", { scope: "entries:write" }],

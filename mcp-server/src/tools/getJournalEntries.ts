@@ -1,7 +1,7 @@
 // TOOL LAYER: what the model can call. Nothing here knows about HTTP.
 import type { McpServer } from "@modelcontextprotocol/server";
 import * as z from "zod/v4";
-import type { GetEntries } from "../data/journalEntries.js";
+import { TooMuchDataError, type GetEntries } from "../data/journalEntries.js";
 
 const MAX_DAYS = 366;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -20,7 +20,10 @@ const inputSchema = z
           `and the range can cover at most ${MAX_DAYS} days`
       )
   })
-  // JSON Schema cannot express these rules, so describe() above states them as well.
+  // JSON Schema cannot express these rules, so describe() above states the main ones.
+  .refine(({ startDate }) => !startDate.startsWith("0000"), {
+    message: "startDate must be in year 0001 or later"
+  })
   .refine(({ startDate, endDate }) => startDate <= endDate, {
     message: "startDate must be on or before endDate"
   })
@@ -65,6 +68,12 @@ export function registerGetJournalEntries(server: McpServer, getEntries: GetEntr
       } catch (error) {
         // Details go to the server's log. The model gets a general message.
         console.error("get_journal_entries failed:", error instanceof Error ? error.message : error);
+        if (error instanceof TooMuchDataError) {
+          return errorResult(
+            "There is too much journal data between these dates to return at once, " +
+              "so no entries were returned. Try a shorter date range."
+          );
+        }
         return errorResult("Could not get journal entries from Clarity. Try again later.");
       }
     }

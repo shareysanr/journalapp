@@ -9,6 +9,7 @@ export const MCP_TOKEN_AUDIENCE = "clarity-api";
 export const MCP_TOKEN_SCOPE = "entries:read";
 export const MCP_TOKEN_KEY_ID = "clarity-mcp-1";
 const MAX_LIFETIME_SECONDS = 120;
+const MAX_CLOCK_DIFFERENCE_SECONDS = 30;
 
 // Reads the issuer WITHOUT checking the signature. Use it only to choose which
 // verifier runs, never to trust the token.
@@ -54,8 +55,17 @@ export function createMcpTokenVerifier(publicKeyBase64: string): (token: string)
     if (scope !== MCP_TOKEN_SCOPE) {
       throw new Error("MCP token has the wrong scope");
     }
-    if (typeof iat !== "number" || typeof exp !== "number" || exp - iat > MAX_LIFETIME_SECONDS) {
+    if (
+      typeof iat !== "number" ||
+      typeof exp !== "number" ||
+      exp <= iat ||
+      exp - iat > MAX_LIFETIME_SECONDS
+    ) {
       throw new Error("MCP token must be short-lived");
+    }
+    // Otherwise a token dated in the future would stay valid until then.
+    if (iat > Date.now() / 1000 + MAX_CLOCK_DIFFERENCE_SECONDS) {
+      throw new Error("MCP token is dated in the future");
     }
     return sub;
   };

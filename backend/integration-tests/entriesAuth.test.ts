@@ -128,6 +128,9 @@ describe("MCP access", () => {
     expect(await get("startDate=2026-12-04")).toEqual(["2026-12-07", "2026-12-04"]);
     expect(await get("endDate=2026-12-01")).toEqual(["2026-12-01"]);
     expect((await call("/api/v1/entries?startDate=bad", mcpToken("user-a"))).status).toBe(400);
+    // PostgreSQL accepts year 1 but has no year 0.
+    expect((await call("/api/v1/entries?startDate=0001-01-01", mcpToken("user-a"))).status).toBe(200);
+    expect((await call("/api/v1/entries?startDate=0000-12-31", mcpToken("user-a"))).status).toBe(400);
   });
 
   it("is refused on every other route", async () => {

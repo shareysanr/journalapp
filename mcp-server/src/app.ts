@@ -2,7 +2,7 @@
 import { createMcpExpressApp } from "@modelcontextprotocol/express";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { createMcpHandler } from "@modelcontextprotocol/server";
-import type { Express, RequestHandler } from "express";
+import type { ErrorRequestHandler, Express, RequestHandler } from "express";
 import type { GetEntries } from "./data/journalEntries.js";
 import { createMcpServer } from "./server.js";
 
@@ -17,6 +17,25 @@ export type AppOptions = {
   // Hostnames accepted in the Host and Origin headers. Default: localhost only.
   allowedHosts?: string[];
   allowedOrigins?: string[];
+};
+
+// Express's own handler would log the error with the request body in it, which
+// anyone can send without signing in. This logs and returns neither.
+const handleError: ErrorRequestHandler = (error, _req, res, _next) => {
+  const isClientError = error?.status >= 400 && error?.status < 500;
+  const status: number = isClientError ? error.status : 500;
+  console.error("Request failed:", status, error?.type ?? error?.name);
+  if (res.headersSent) {
+    res.destroy();
+    return;
+  }
+  res.status(status).json({
+    jsonrpc: "2.0",
+    error: isClientError
+      ? { code: -32600, message: "Invalid request" }
+      : { code: -32603, message: "Internal error" },
+    id: null
+  });
 };
 
 export function createApp(options: AppOptions): Express {
@@ -42,9 +61,20 @@ export function createApp(options: AppOptions): Express {
   }
 
   app.all("/mcp", authenticate, (req, res) => {
+    // The SDK would run all messages in a batch at once, up to 100 tool calls.
+    if (Array.isArray(req.body)) {
+      res.status(400).json({
+        jsonrpc: "2.0",
+        error: { code: -32600, message: "Send one message per request, not a batch" },
+        id: null
+      });
+      return;
+    }
     // Express has already parsed the body, so pass it along.
     void mcpHandler(req, res, req.body);
   });
+
+  app.use(handleError);
 
   return app;
 }

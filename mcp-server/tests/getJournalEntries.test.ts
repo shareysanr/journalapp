@@ -6,7 +6,7 @@ import type { RequestHandler } from "express";
 import { jwtVerify } from "jose";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
-import { createGetEntries } from "../src/data/journalEntries.js";
+import { createGetEntries, MAX_RESPONSE_BYTES } from "../src/data/journalEntries.js";
 import { createServiceTokenSigner } from "../src/serviceToken.js";
 
 const { privateKey, publicKey } = generateKeyPairSync("ed25519");
@@ -52,17 +52,21 @@ const json =
     res.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(body));
   };
 
-async function rpc(method: string, params: object, user?: string) {
+function post(body: string, user?: string) {
   const { port } = mcp.address() as AddressInfo;
-  const response = await fetch(`http://127.0.0.1:${port}/mcp`, {
+  return fetch(`http://127.0.0.1:${port}/mcp`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
       ...(user ? { "x-test-user": user } : {})
     },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })
+    body
   });
+}
+
+async function rpc(method: string, params: object, user?: string) {
+  const response = await post(JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), user);
   const text = await response.text();
   // The answer is either plain JSON or a one-message event stream.
   const data = text.split("\n").find((line) => line.startsWith("data: {"));
@@ -115,6 +119,52 @@ describe("get_journal_entries", () => {
     );
   });
 
+  it("returns a full year of long entries complete", async () => {
+    const entries = Array.from({ length: 366 }, (_, id) => ({
+      ...entry,
+      id,
+      notes: `${id} ${"é".repeat(1000)}`
+    }));
+    respond = json(200, { data: { entries } });
+    const result = await callTool({ startDate: "2026-01-01", endDate: "2026-12-31" }, "user-a");
+    expect(result.isError).toBeFalsy();
+    expect(JSON.parse(result.content[0].text).entries).toEqual(entries);
+  });
+
+  it("returns an error, not partial entries, when there is too much data", async () => {
+    const body = JSON.stringify({ data: { entries: [entry] } });
+    respond = (_req, res) => void res.end(body.padEnd(MAX_RESPONSE_BYTES));
+    expect((await callTool(week, "user-a")).isError).toBeFalsy();
+
+    respond = (_req, res) => void res.end(body.padEnd(MAX_RESPONSE_BYTES + 1));
+    const result = await callTool(week, "user-a");
+    expect(result.isError).toBe(true);
+    expect(result.content).toHaveLength(1);
+    expect(result.content[0].text).toContain("Try a shorter date range");
+    expect(result.content[0].text).not.toContain("private note");
+  });
+
+  it("refuses batches without calling the API", async () => {
+    const call = {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "get_journal_entries", arguments: week }
+    };
+    const response = await post(JSON.stringify([call, { ...call, id: 2 }]), "user-a");
+    expect(response.status).toBe(400);
+    expect((await response.json()).error.message).toContain("one message per request");
+    expect(apiRequests).toEqual([]);
+  });
+
+  it("does not log or return the content of malformed requests", async () => {
+    const response = await post('{"a": secret-detail}');
+    expect(response.status).toBe(400);
+    expect(await response.text()).not.toContain("secret-detail");
+    expect(console.error).toHaveBeenLastCalledWith("Request failed:", 400, "entity.parse.failed");
+    expect(JSON.stringify(vi.mocked(console.error).mock.calls)).not.toContain("secret-detail");
+  });
+
   it("signs a 60-second read-only token for the signed-in user", async () => {
     await callTool(week, "user-a");
     const token = apiRequests[0].authorization.replace("Bearer ", "");
@@ -137,6 +187,7 @@ describe("get_journal_entries", () => {
 
   it.each([
     ["reversed", { startDate: "2026-12-07", endDate: "2026-12-01" }],
+    ["year 0000", { startDate: "0000-01-01", endDate: "0000-01-02" }],
     ["impossible", { startDate: "2026-02-30", endDate: "2026-03-01" }],
     ["too long", { startDate: "2025-01-01", endDate: "2026-01-02" }]
   ])("rejects %s date ranges before calling the API", async (_name, args) => {
@@ -147,6 +198,7 @@ describe("get_journal_entries", () => {
   it.each<[string, RequestListener]>([
     ["an error status", json(500, { error: { message: "secret detail" } })],
     ["an unexpected body", json(200, { data: { entries: [{ notes: "secret detail" }] } })],
+    ["malformed JSON", (_req, res) => void res.end('secret detail')],
     ["a redirect", (_req, res) => void res.writeHead(302, { Location: "/elsewhere" }).end()]
   ])("reports %s without exposing details", async (_name, listener) => {
     respond = listener;
