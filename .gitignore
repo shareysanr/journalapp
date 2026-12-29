@@ -24,3 +24,4 @@ terraform.rc
 
 # Environment variables
 .env
+.env.mcp

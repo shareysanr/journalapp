@@ -2,8 +2,10 @@ import { Request, Response, Router } from "express";
 import type { Entry as PrismaEntry } from "../generated/prisma/client";
 import { prisma } from "../config/prisma";
 import { requireAuth } from "../middleware/requireAuth";
+import { requireAuthOrMcp } from "../middleware/requireAuthOrMcp";
+import { parseEntryDateRange } from "../utils/entryDateRange";
 import { parseEntryPayload } from "../utils/entryValidation";
-import { getUpcomingReportEntryRange } from "../utils/reportSchedule";
+import { dateStringToUtcStart, getUpcomingReportEntryRange } from "../utils/reportSchedule";
 import { evaluateEntryAchievements } from "../services/achievementService";
 
 const router = Router();
@@ -73,12 +75,27 @@ router.post("/api/v1/entries", requireAuth, async (req: Request, res: Response) 
   });
 });
 
-router.get("/api/v1/entries", requireAuth, async (req: Request, res: Response) => {
+// Optional startDate and endDate query parameters filter the entries. The dates in
+// the response are the upcoming report's range, not the filter.
+router.get("/api/v1/entries", requireAuthOrMcp, async (req: Request, res: Response) => {
+  const range = parseEntryDateRange(req.query);
+  if (!range.ok) {
+    return res.status(400).json({
+      error: { message: range.message }
+    });
+  }
+
   const userId = req.auth!.userId;
   const { startDate, endDate } = getUpcomingReportEntryRange();
 
   const rows = await prisma.entry.findMany({
-    where: { userId },
+    where: {
+      userId,
+      date: {
+        gte: range.data.startDate ? dateStringToUtcStart(range.data.startDate) : undefined,
+        lte: range.data.endDate ? dateStringToUtcStart(range.data.endDate) : undefined
+      }
+    },
     orderBy: [{ date: "desc" }, { id: "desc" }]
   });
 

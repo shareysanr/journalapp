@@ -10,6 +10,7 @@
     "start": "node dist/server.js",
     "worker:weekly-reports": "node dist/workers/weeklyReportWorker.js",
     "migrate:deploy": "prisma migrate deploy",
+    "test:integration": "vitest run --config vitest.integration.config.mts",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage"
   },
